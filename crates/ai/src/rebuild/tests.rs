@@ -26,10 +26,14 @@ fn kind_of(request: &str, target: &TargetRef, stack: &str) -> &'static str {
     KindRegistry::built_in().detect(request, target, stack).unwrap().id()
 }
 fn brief(ws: &Workspace, k: &str, deep: bool, ghidra: bool, editor: Option<&Path>, assets: bool, extra: Option<&str>) -> String {
-    super::brief(kind(k).as_ref(), &BriefCx { ws, deep, ghidra, editor, assets, image_model: None, sees_pictures: true, sandboxed: false }, extra)
+    super::brief(
+        kind(k).as_ref(),
+        &BriefCx { ws, deep, ghidra, editor, assets, image_model: None, delivery: super::kinds::Delivery::ReadTool, sandboxed: false },
+        extra,
+    )
 }
 fn refine(k: &str, check: &CheckResult) -> String {
-    kind(k).refine(check, true)
+    kind(k).refine(check, super::kinds::Delivery::ReadTool)
 }
 fn follow_up(message: &str, k: &str) -> String {
     super::follow_up(message, kind(k).as_ref(), false)
@@ -546,7 +550,7 @@ fn notes_added_while_it_works_reach_the_agent_at_its_next_step() {
     let mut ws = Workspace::create(d.path(), "x", "Copy this game", TargetRef::None).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     let notes: Arc<Mutex<Vec<Note>>> = Arc::default();
-    let w = Worker {
+    let mut w = Worker {
         wake: Default::default(),
         engine: Arc::new(Engine::new(craft_anything_engine::testing::session())),
         tx,
@@ -566,8 +570,9 @@ fn notes_added_while_it_works_reach_the_agent_at_its_next_step() {
         self_check: None,
         reset_progress_after_notes: false,
         taken_in_turn: Vec::new(),
+        pictures: Vec::new(),
     };
-    assert!(w.added(&mut ws, true, true).unwrap().is_none(), "nothing added, nothing to say");
+    assert!(w.added(&mut ws, true, super::kinds::Delivery::ReadTool).unwrap().is_none(), "nothing added, nothing to say");
     use craft_anything_engine::questions::{self, AskedQuestion};
     let asked = AskedQuestion { deep: false, ..AskedQuestion::new("where is the score kept".into(), "In src.".into(), true, "Stand-in".into(), None, 0) };
     questions::add(&ws, asked.clone()).unwrap();
@@ -583,14 +588,14 @@ fn notes_added_while_it_works_reach_the_agent_at_its_next_step() {
     notes.lock().unwrap().push(note(9, "Older"));
     std::thread::sleep(Duration::from_millis(5));
     craft_anything_engine::tools::deep::stop_for(&ws.root).unwrap();
-    w.added(&mut ws, true, true).unwrap().unwrap();
+    w.added(&mut ws, true, super::kinds::Delivery::ReadTool).unwrap().unwrap();
     assert!(craft_anything_engine::tools::deep::stopped(&ws.root), "a note from before the stop doesn't undo it");
     let _ = rx.try_iter().count();
     std::thread::sleep(Duration::from_millis(5));
     let mut first = note(1, "Make it faster");
     first.questions = vec![asked];
     notes.lock().unwrap().extend([first, note(2, "A blue sky")]);
-    let (p, more) = w.added(&mut ws, true, true).unwrap().unwrap();
+    let (p, more) = w.added(&mut ws, true, super::kinds::Delivery::ReadTool).unwrap().unwrap();
     assert!(!craft_anything_engine::tools::deep::stopped(&ws.root), "a note is a new request, so Ghidra may run again");
     assert!(p.contains("where is the score kept") && p.contains("- Make it faster (pictures: a.png)\n- A blue sky"), "{p}");
     assert_eq!(more.len(), 1, "the question is marked told after the turn");
@@ -715,6 +720,7 @@ fn notes_worker(ws: &Workspace, run: &RebuildRun) -> Worker {
         self_check: None,
         reset_progress_after_notes: false,
         taken_in_turn: Vec::new(),
+        pictures: Vec::new(),
     }
 }
 
@@ -731,7 +737,7 @@ fn a_note_left_before_a_stop_keeps_it_across_a_restart() {
         assert_eq!(left.len(), 1, "the note was left for the next run");
         let run = bare_run(ws);
         run.restore_left(left);
-        notes_worker(ws, &run).added(ws, true, true).unwrap().expect("the left note is read");
+        notes_worker(ws, &run).added(ws, true, super::kinds::Delivery::ReadTool).unwrap().expect("the left note is read");
         assert!(run.waiting().is_empty(), "the builder took it");
         deep::stopped(&ws.root)
     }
@@ -766,14 +772,64 @@ fn pictures_of_the_original_reach_the_builder() {
     let d = tempfile::tempdir().unwrap();
     let ws = Workspace::create(d.path(), "Game", "Copy this game", TargetRef::None).unwrap();
     assert!(!brief(&ws, "game", false, false, None, false, None).contains("reference/picture"));
-    assert!(pictures_reminder(&ws, true).is_empty());
+    assert!(pictures_reminder(&ws, super::kinds::Delivery::ReadTool).is_empty());
     let pic = d.path().join("shot.webp");
     std::fs::write(&pic, "x").unwrap();
     ws.add_references(&[pic]).unwrap();
     let b = brief(&ws, "game", false, false, None, false, None);
     assert!(b.contains("reference/picture-1.webp") && b.contains("--screenshot"), "{b}");
     assert!(!brief(&ws, "website", false, false, None, false, None).contains("--screenshot"), "websites are photographed for it");
-    assert!(pictures_reminder(&ws, true).contains("1 picture(s)"));
+    assert!(pictures_reminder(&ws, super::kinds::Delivery::ReadTool).contains("1 picture(s)"));
+}
+
+#[test]
+fn a_rounds_screenshots_are_collected_for_attached_pictures() {
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "Site", "Clone it", TargetRef::None).unwrap();
+    let routes = ws.checks_dir().join("round-2/routes/home");
+    std::fs::create_dir_all(&routes).unwrap();
+    std::fs::write(ws.checks_dir().join("round-2/screenshot-1440.png"), "x").unwrap();
+    std::fs::write(routes.join("screenshot-390.png"), "x").unwrap();
+    std::fs::write(ws.checks_dir().join("round-2/capture.json"), "{}").unwrap();
+    let mut pics = super::round_pictures(&ws, 2);
+    pics.sort();
+    assert_eq!(pics.len(), 2, "{pics:?}");
+    assert!(pics.iter().all(|p| p.extension().is_some_and(|e| e == "png")), "{pics:?}");
+    assert!(super::round_pictures(&ws, 3).is_empty(), "another round's screenshots stay out");
+}
+
+#[test]
+fn a_note_with_a_picture_hands_it_to_a_builder_that_gets_pictures_attached() {
+    let d = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(d.path(), "x", "Make it", TargetRef::None).unwrap();
+    std::fs::create_dir_all(ws.attachments_dir()).unwrap();
+    let pic = ws.attachments_dir().join("picture-1.png");
+    std::fs::write(&pic, "x").unwrap();
+    let now = std::time::SystemTime::now();
+    let mut w = check_worker(&ws, false);
+    w.notes.lock().unwrap().push(Note {
+        id: 1,
+        text: "use this blue".into(),
+        shown: "use this blue".into(),
+        pictures: vec![pic.clone()],
+        questions: Vec::new(),
+        added: now,
+    });
+    let (prompt, _) = w.added(&mut ws, false, super::kinds::Delivery::Attached).unwrap().unwrap();
+    assert!(prompt.contains("use this blue"), "{prompt}");
+    assert_eq!(w.pictures, [pic], "the note's picture rides along");
+    // A builder that opens pictures from disk is not sent them: it reads the path instead.
+    let mut w = check_worker(&ws, false);
+    w.notes.lock().unwrap().push(Note {
+        id: 2,
+        text: "and this".into(),
+        shown: "and this".into(),
+        pictures: vec![ws.attachments_dir().join("picture-1.png")],
+        questions: Vec::new(),
+        added: now,
+    });
+    w.added(&mut ws, false, super::kinds::Delivery::ReadTool).unwrap().unwrap();
+    assert!(w.pictures.is_empty(), "a Read-tool builder opens them from disk");
 }
 
 /// What a builder that can't look at pictures (the API loop) is told to open or look at a
@@ -803,8 +859,8 @@ fn said_to_look(text: &str) -> Option<&'static str> {
 /// what to use instead.
 #[test]
 fn a_builder_that_cant_see_is_never_sent_to_a_picture() {
-    let sees_only = |ws: &Workspace, k: &str, deep: bool, assets: bool, sees_pictures: bool| {
-        super::brief(kind(k).as_ref(), &BriefCx { ws, deep, ghidra: false, editor: None, assets, image_model: None, sees_pictures, sandboxed: false }, None)
+    let sees_only = |ws: &Workspace, k: &str, deep: bool, assets: bool, delivery: super::kinds::Delivery| {
+        super::brief(kind(k).as_ref(), &BriefCx { ws, deep, ghidra: false, editor: None, assets, image_model: None, delivery, sandboxed: false }, None)
     };
     let mut checked = 0;
     // Everything a sighted builder is sent, to show the guard's phrases are still what it's told.
@@ -826,14 +882,14 @@ fn a_builder_that_cant_see_is_never_sent_to_a_picture() {
                     ws.add_references(&[p]).unwrap();
                 }
                 let case = format!("{k} {target} deep={deep} assets={assets} pictures={pics} generated={generated}");
-                let blind = sees_only(&ws, k, deep, assets, false);
+                let blind = sees_only(&ws, k, deep, assets, super::kinds::Delivery::Blind);
                 assert_eq!(said_to_look(&blind), None, "{case}:\n{blind}");
-                sighted_all.push_str(&sees_only(&ws, k, deep, assets, true));
-                sighted_all.push_str(&pictures_reminder(&ws, true));
+                sighted_all.push_str(&sees_only(&ws, k, deep, assets, super::kinds::Delivery::ReadTool));
+                sighted_all.push_str(&pictures_reminder(&ws, super::kinds::Delivery::ReadTool));
                 if pics {
                     assert!(blind.contains("you can't look at pictures") && blind.contains("core_person_ask"), "{case}:\n{blind}");
-                    assert_eq!(said_to_look(&pictures_reminder(&ws, false)), None, "{case}");
-                    assert!(pictures_reminder(&ws, false).contains("you can't look at them"), "{case}");
+                    assert_eq!(said_to_look(&pictures_reminder(&ws, super::kinds::Delivery::Blind)), None, "{case}");
+                    assert!(pictures_reminder(&ws, super::kinds::Delivery::Blind).contains("you can't look at them"), "{case}");
                 }
                 if target == "web" && k == "website" {
                     assert!(blind.contains("`layouts`") && !blind.contains("screenshot and `layouts`"), "{case}:\n{blind}");
@@ -845,25 +901,51 @@ fn a_builder_that_cant_see_is_never_sent_to_a_picture() {
             }
         }
         let mut c = CheckResult::new("x", 3, true, String::from("the note"));
-        assert_eq!(said_to_look(&kind(k).refine(&c, false)), None, "{k}");
+        assert_eq!(said_to_look(&kind(k).refine(&c, super::kinds::Delivery::Blind)), None, "{k}");
         c.similarity = Some(71.0);
-        let blind = kind(k).refine(&c, false);
+        let blind = kind(k).refine(&c, super::kinds::Delivery::Blind);
         assert_eq!(said_to_look(&blind), None, "{k}: {blind}");
         if k == "website" {
             assert!(blind.contains("checks/round-3/capture.json") && blind.contains("capture/capture.json"), "{blind}");
         }
-        sighted_all.push_str(&kind(k).refine(&c, true));
+        sighted_all.push_str(&kind(k).refine(&c, super::kinds::Delivery::ReadTool));
     }
     assert!(checked >= 100, "only {checked} cases");
-    sighted_all.push_str(&super::kinds::screenshot::contract(true));
+    sighted_all.push_str(&super::kinds::screenshot::contract(super::kinds::Delivery::ReadTool));
     for phrase in LOOK_AT_A_PICTURE.iter().filter(|p| **p != "now.png) and look at the picture") {
         assert!(sighted_all.contains(phrase), "{phrase:?} is no longer said to any builder: the guard is stale");
     }
     // The --screenshot contract, also sent inside a failed check's note.
-    assert_eq!(said_to_look(&super::kinds::screenshot::contract(false)), None);
+    assert_eq!(said_to_look(&super::kinds::screenshot::contract(super::kinds::Delivery::Blind)), None);
     assert_eq!(said_to_look(super::kinds::screenshot::SCREENSHOT_CONTRACT), None, "a check's note may reach a blind builder");
     // The API loop's own note says it once; agent apps aren't told.
     assert!(!API_BUILDER.contains("can't look at pictures") && BLIND_BUILDER.contains("can't look at pictures"));
+}
+
+/// A builder whose pictures arrive attached is told they are attached, and never sent to open them.
+#[test]
+fn a_builder_with_attached_pictures_is_told_to_look_at_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(dir.path(), "P", "Make it", TargetRef::None).unwrap();
+    let p = dir.path().join("shot.png");
+    std::fs::write(&p, "x").unwrap();
+    ws.add_references(&[p]).unwrap();
+    let attached = super::brief(
+        kind("website").as_ref(),
+        &BriefCx {
+            ws: &ws,
+            deep: false,
+            ghidra: false,
+            editor: None,
+            assets: false,
+            image_model: None,
+            delivery: super::kinds::Delivery::Attached,
+            sandboxed: false,
+        },
+        None,
+    );
+    assert!(attached.contains("attached to your messages"), "{attached}");
+    assert!(!attached.contains("Read tool"), "{attached}");
 }
 
 mod typed_retries {
@@ -1683,7 +1765,16 @@ fn a_registered_kind_is_chosen_from_its_words_and_brings_its_checks() {
     assert_eq!(checks.iter().map(|c| c.id()).collect::<Vec<_>>(), ["outline"]);
     let b = super::brief(
         &SlidesKind,
-        &BriefCx { ws: &ws, deep: false, ghidra: false, editor: None, assets: false, image_model: None, sees_pictures: true, sandboxed: false },
+        &BriefCx {
+            ws: &ws,
+            deep: false,
+            ghidra: false,
+            editor: None,
+            assets: false,
+            image_model: None,
+            delivery: super::kinds::Delivery::ReadTool,
+            sandboxed: false,
+        },
         None,
     );
     assert!(b.contains("What to build: a slide deck."), "{b}");
@@ -1822,6 +1913,7 @@ fn an_api_backend_builds_with_the_build_tools() {
         self_check: None,
         reset_progress_after_notes: false,
         taken_in_turn: Vec::new(),
+        pictures: Vec::new(),
     };
     w.attach(&ws).unwrap();
     // The model writes a file with the Build tools, then answers.
@@ -1874,7 +1966,16 @@ fn other_pages_of_the_same_site_are_picked_from_its_links() {
     // The brief mentions the other pages only when some were captured.
     let d = tempfile::tempdir().unwrap();
     let ws = Workspace::create(d.path(), "Shop", "Clone it", TargetRef::Website { url: "https://shop.example.com/".into() }).unwrap();
-    let cx = |ws| BriefCx { ws, deep: false, ghidra: false, editor: None, assets: false, image_model: None, sees_pictures: true, sandboxed: false };
+    let cx = |ws| BriefCx {
+        ws,
+        deep: false,
+        ghidra: false,
+        editor: None,
+        assets: false,
+        image_model: None,
+        delivery: super::kinds::Delivery::ReadTool,
+        sandboxed: false,
+    };
     // #1590: and it always says how to run the site without Craft Anything.
     assert_eq!(kinds::WebsiteKind.brief_sections(&cx(&ws)), [kinds::website::HOW_TO_RUN]);
     std::fs::create_dir_all(ws.capture_dir()).unwrap();
@@ -2034,6 +2135,7 @@ fn the_mechanics_sheet_is_required_without_claiming_effective_behavior() {
         self_check: None,
         reset_progress_after_notes: false,
         taken_in_turn: Vec::new(),
+        pictures: Vec::new(),
     };
     let check = |round| w.run_checks(&ws, &SheetKind, round).unwrap().remove(0);
 
@@ -3569,6 +3671,7 @@ pub(crate) fn check_worker(ws: &Workspace, deep: bool) -> Worker {
         self_check: None,
         reset_progress_after_notes: false,
         taken_in_turn: Vec::new(),
+        pictures: Vec::new(),
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
@@ -4031,7 +4134,7 @@ fn a_resumed_game_builder_hears_the_asset_choice_as_it_is_now() {
     let mut ws = Workspace::create(d.path(), "Game", "A snake game", TargetRef::None).unwrap();
     let game = kind("game");
     fn cx(ws: &Workspace, assets: bool) -> BriefCx<'_> {
-        BriefCx { ws, deep: false, ghidra: false, editor: None, assets, image_model: None, sees_pictures: true, sandboxed: false }
+        BriefCx { ws, deep: false, ghidra: false, editor: None, assets, image_model: None, delivery: super::kinds::Delivery::ReadTool, sandboxed: false }
     }
     assert!(game.follow_up_sections(&cx(&ws, true)).is_empty(), "off and never used: nothing to say");
     // Turned on after the first build, with a key: the follow-up carries the asset note and budget.
@@ -4206,6 +4309,7 @@ fn preparing_the_builders_agent_does_not_lock_up() {
         self_check: None,
         reset_progress_after_notes: false,
         taken_in_turn: Vec::new(),
+        pictures: Vec::new(),
     };
     let entry = crate::BackendEntry {
         config: crate::BackendConfig {
@@ -4252,6 +4356,7 @@ fn the_run_answers_the_builders_own_check_during_its_turn() {
         self_check: Some((Arc::new(SheetKind), 90.0)),
         reset_progress_after_notes: false,
         taken_in_turn: Vec::new(),
+        pictures: Vec::new(),
     };
     let mut builder = ChecksItsWork { root: ws.root.clone(), asked: None, reply: None };
     let reply = w.turn(&mut ws, &mut builder, "Build it.", true, None).unwrap();
@@ -4294,6 +4399,7 @@ fn a_stopped_build_answers_the_check_it_took() {
         self_check: Some((Arc::new(SheetKind), 90.0)),
         reset_progress_after_notes: false,
         taken_in_turn: Vec::new(),
+        pictures: Vec::new(),
     };
     let asks = Inbox::new(self_check::asks_dir(&ws.root));
     let id = asks.post(craft_anything_engine::inbox::RequestKind::Question, "Check the build", "", Vec::new(), false, None).unwrap();
@@ -4456,6 +4562,7 @@ fn decompiling_once_is_remembered_by_the_project() {
         self_check: None,
         reset_progress_after_notes: false,
         taken_in_turn: Vec::new(),
+        pictures: Vec::new(),
     };
     let mut builder = Decompiles { events: Vec::new() };
     w.turn(&mut ws, &mut builder, "Build it.", true, None).unwrap();
@@ -4524,6 +4631,7 @@ fn a_build_says_why_it_refused_a_tool_that_needs_consent() {
         self_check: None,
         reset_progress_after_notes: false,
         taken_in_turn: Vec::new(),
+        pictures: Vec::new(),
     };
     let mut builder = AsksConsent::default();
     w.turn(&mut ws, &mut builder, "Build it.", true, None).unwrap();
@@ -4776,6 +4884,7 @@ fn a_note_the_builder_took_at_a_step_joins_the_feed_and_isnt_sent_again() {
         self_check: None,
         reset_progress_after_notes: false,
         taken_in_turn: Vec::new(),
+        pictures: Vec::new(),
     };
     let dir = notes::notes_dir(&ws.inbox_dir());
     notes::hand_over(&dir, 1, "make the header blue", None).unwrap();
@@ -4792,7 +4901,7 @@ fn a_note_the_builder_took_at_a_step_joins_the_feed_and_isnt_sent_again() {
     assert_eq!(shown, ["make the header blue"], "it joins the feed as soon as the builder took it");
     assert!(!notes::was_read(&dir, 1), "its files are gone");
     // After the turn, only the note nobody took is sent, and no hook can hand it over again.
-    let (follow, _) = w.added(&mut ws, true, true).unwrap().unwrap();
+    let (follow, _) = w.added(&mut ws, true, super::kinds::Delivery::ReadTool).unwrap().unwrap();
     assert!(follow.contains("add a footer") && !follow.contains("make the header blue"), "{follow}");
     assert!(notes::claim(&dir).is_empty());
 }
@@ -5239,6 +5348,7 @@ fn a_session_left_on_another_computer_starts_a_new_one_from_the_project() {
         self_check: None,
         reset_progress_after_notes: false,
         taken_in_turn: Vec::new(),
+        pictures: Vec::new(),
     };
     let first = resumed_elsewhere("THE BRIEF", &ws.manifest.last_reply, None);
     let reply = w.turn(&mut ws, &mut agent, "The person asks: make it blue", true, Some(first)).unwrap();
@@ -5298,6 +5408,7 @@ fn a_missing_session_with_nothing_to_start_from_is_said_plainly() {
         self_check: None,
         reset_progress_after_notes: false,
         taken_in_turn: Vec::new(),
+        pictures: Vec::new(),
     };
     let e = w
         .turn_with_wait(&mut ws, &mut agent, "Carry on.", true, None, |_, _| panic!("a missing session without a fresh start must not be retried"))
@@ -5368,6 +5479,7 @@ fn the_builders_conversation_travels_with_the_project() {
         self_check: None,
         reset_progress_after_notes: false,
         taken_in_turn: Vec::new(),
+        pictures: Vec::new(),
     };
     let adapter = KeepsSessions(store.path().to_path_buf());
     // No session yet, or one this computer doesn't have: nothing to keep, nothing said.
@@ -5449,6 +5561,7 @@ fn waiting_for_another_analysis(d: &Path, limit_secs: u64) -> (Worker, std::sync
         self_check: None,
         reset_progress_after_notes: false,
         taken_in_turn: Vec::new(),
+        pictures: Vec::new(),
     };
 
     // Another process is already analysing this program: a fresh lock beside its project.
@@ -5546,6 +5659,7 @@ fn a_later_run_opens_the_projects_program_again_for_the_builder() {
             self_check: None,
             reset_progress_after_notes: false,
             taken_in_turn: Vec::new(),
+            pictures: Vec::new(),
         };
         w.reopen_target(&mut ws, app.as_ref(), true, deep).unwrap();
         assert!(w.engine.session().shared_targets().is_empty(), "a builder over SSH isn't handed this computer's targets");

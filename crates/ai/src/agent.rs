@@ -537,12 +537,12 @@ impl AgentLoop {
 
     /// Handle one user message to completion.
     pub fn handle(&mut self, text: &str) {
-        self.handle_turn(Some(text));
+        self.handle_turn(Some(text), &[]);
     }
 
     /// A retry has no new user message: keep completed tool calls and their results, then
     /// continue the failed model request using the same history.
-    fn handle_turn(&mut self, text: Option<&str>) {
+    fn handle_turn(&mut self, text: Option<&str>, pictures: &[std::path::PathBuf]) {
         self.stop.reset();
         self.resend = text.is_none();
         let cancel = CancelToken::default();
@@ -555,6 +555,20 @@ impl AgentLoop {
         }
         if let Some(text) = text {
             context::push_user_text(&mut self.history, text);
+        }
+        if !pictures.is_empty() {
+            let mut blocks = Vec::new();
+            for p in pictures {
+                if let Ok(b) = Block::image_file(p) {
+                    blocks.push(b);
+                }
+            }
+            if !blocks.is_empty() {
+                match self.history.last_mut() {
+                    Some(m) if m.role == Speaker::User => m.blocks.extend(blocks),
+                    _ => self.history.push(Msg { role: Speaker::User, blocks }),
+                }
+            }
         }
         let max_turns = self.chain.get(self.current).map(|s| s.max_turns).unwrap_or(DEFAULT_MAX_TURNS).max(1);
         let mut msg_usage = Usage::default();
@@ -1059,7 +1073,7 @@ fn wait_answer(rx: &Receiver<Answer>, stop: &Stop) -> Option<Answer> {
 
 /// A conversation with an API backend: a worker thread runs [`AgentLoop`].
 pub struct ApiConversation {
-    to_worker: Sender<(Option<String>, Duration)>,
+    to_worker: Sender<(Option<String>, Vec<std::path::PathBuf>, Duration)>,
     waited: Duration,
     events: Receiver<AgentEvent>,
     busy: Arc<AtomicBool>,
@@ -1083,7 +1097,7 @@ impl ApiConversation {
             return Err(ToolError::unavailable("No AI backend could be started.").with_remediation("Add one in Settings → AI."));
         }
         let (etx, erx) = std::sync::mpsc::channel();
-        let (wtx, wrx) = std::sync::mpsc::channel::<(Option<String>, Duration)>();
+        let (wtx, wrx) = std::sync::mpsc::channel::<(Option<String>, Vec<std::path::PathBuf>, Duration)>();
         let asked: Arc<Mutex<Asked>> = Arc::default();
         let busy = Arc::new(AtomicBool::new(false));
         let stop = Stop::default();
@@ -1121,9 +1135,9 @@ impl ApiConversation {
         std::thread::Builder::new()
             .name("ai-agent".into())
             .spawn(move || {
-                while let Ok((text, held)) = wrx.recv() {
+                while let Ok((text, pictures, held)) = wrx.recv() {
                     agent.held = held;
-                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| agent.handle_turn(text.as_deref())));
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| agent.handle_turn(text.as_deref(), &pictures)));
                     if r.is_err() {
                         let _ = etx.send(AgentEvent::Error {
                             message: "The assistant hit a bug and stopped safely.".into(),
@@ -1143,10 +1157,10 @@ impl ApiConversation {
         self.resumed
     }
 
-    fn submit(&mut self, text: Option<String>) {
+    fn submit(&mut self, text: Option<String>, pictures: Vec<std::path::PathBuf>) {
         *self.failure.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.busy.store(true, Ordering::SeqCst);
-        if self.to_worker.send((text, std::mem::take(&mut self.waited))).is_err() {
+        if self.to_worker.send((text, pictures, std::mem::take(&mut self.waited))).is_err() {
             self.busy.store(false, Ordering::SeqCst);
             self.queued.push(AgentEvent::Error {
                 message: "The assistant isn't running any more.".into(),
@@ -1159,11 +1173,15 @@ impl ApiConversation {
 
 impl Conversation for ApiConversation {
     fn send(&mut self, text: &str) {
-        self.submit(Some(text.to_string()));
+        self.submit(Some(text.to_string()), Vec::new());
+    }
+
+    fn send_pictures(&mut self, text: &str, pictures: &[std::path::PathBuf]) {
+        self.submit(Some(text.to_string()), pictures.to_vec());
     }
 
     fn retry(&mut self, _text: &str) {
-        self.submit(None);
+        self.submit(None, Vec::new());
     }
 
     fn waiting_to_retry(&mut self, wait: Duration, refused: bool) -> Option<crate::requests::Shown> {

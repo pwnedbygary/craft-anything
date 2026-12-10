@@ -294,7 +294,7 @@ mod tests {
         assert!(!note.contains("missing") && !note.contains("Welcome") && !note.contains("home"), "{note}");
         assert!(note.contains("not verified"), "{note}");
         let result = CheckResult { similarity: Some(90.0), claims: check.claim.into_iter().collect(), ..CheckResult::new("web-visual", 1, true, note) };
-        let refine = super::super::WebsiteKind.refine(&result, false);
+        let refine = super::super::WebsiteKind.refine(&result, super::super::Delivery::Blind);
         assert!(!refine.contains("Welcome") && !refine.contains("home"));
     }
 
@@ -325,7 +325,7 @@ mod tests {
             let note = checked.note.unwrap();
             assert!(note.contains("missing words") && note.contains("home") && note.contains("missing headings") && note.contains("Welcome"), "{tag}: {note}");
             let result = CheckResult { similarity: Some(90.0), ..CheckResult::new("web-visual", 1, true, note) };
-            let refine = super::super::WebsiteKind.refine(&result, false);
+            let refine = super::super::WebsiteKind.refine(&result, super::super::Delivery::Blind);
             assert!(refine.contains("home") && refine.contains("Welcome"), "{refine}");
         }
     }

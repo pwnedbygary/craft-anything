@@ -283,11 +283,15 @@ impl TargetKind for WebsiteKind {
         if matches!(ws.manifest.target, TargetRef::Website { .. }) { vec![Box::new(WebVisualCheck)] } else { vec![Box::new(BuildCheck)] }
     }
 
-    fn refine(&self, check: &CheckResult, sees_pictures: bool) -> String {
+    fn refine(&self, check: &CheckResult, delivery: Delivery) -> String {
         match check.similarity {
-            Some(s) if sees_pictures => format!(
+            Some(s) if delivery == Delivery::ReadTool => format!(
                 "Check {}: compared with the original, your build looks {s:.0}% alike ({}). Your screenshots are in checks/round-{}/ (screenshot-<width>.png for each width, and routes/<page>/ for other pages) with the layout measured at each width in its capture.json; the original's are in capture/. Open each pair with the Read tool, fix the biggest visible differences first (layout and section order, spacing, sizes, colours, fonts, missing parts), fix the padding, items per row, sizes, colours and fonts the check names at each width with the exact values it gives, add any missing headings or words it lists, build it again, and reply with 1-2 plain sentences on what you changed.",
                 check.round, check.note, check.round
+            ),
+            Some(s) if delivery == Delivery::Attached => format!(
+                "Check {}: compared with the original, your build looks {s:.0}% alike ({}). The screenshots of this round are attached to this note, and the layout is measured at each width in its capture.json; the original's are in capture/. Fix the biggest visible differences first (layout and section order, spacing, sizes, colours, fonts, missing parts), fix the padding, items per row, sizes, colours and fonts the check names at each width with the exact values it gives, add any missing headings or words it lists, build it again, and reply with 1-2 plain sentences on what you changed.",
+                check.round, check.note
             ),
             // The likeness is measured from the screenshots, but the same measurements are in
             // text: the build's capture.json beside the original's.

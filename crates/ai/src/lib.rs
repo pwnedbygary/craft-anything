@@ -524,6 +524,11 @@ pub enum AgentEvent {
 /// A chat with the agent about the current session.
 pub trait Conversation: Send {
     fn send(&mut self, text: &str);
+    /// A turn with pictures attached to it. Adapters that cannot hold pictures
+    /// (agent apps that open them from disk themselves) send just the text.
+    fn send_pictures(&mut self, text: &str, _pictures: &[std::path::PathBuf]) {
+        self.send(text);
+    }
     /// Retry an interrupted turn. Stateless adapters resend `text`; a conversation that keeps
     /// its own history can continue it without appending the user's message again.
     fn retry(&mut self, text: &str) {

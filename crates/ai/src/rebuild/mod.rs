@@ -23,7 +23,7 @@ use craft_anything_engine::inbox::{Answer, Inbox, InboxDir, Request};
 use craft_anything_engine::project::{Project, Purpose};
 use craft_anything_engine::questions::AskedQuestion;
 use craft_anything_engine::workspace::progress::{AppFingerprintCache, BuildProgress};
-use craft_anything_engine::workspace::{CheckResult, ProjectUsage, Status, TargetRef, Workspace};
+use craft_anything_engine::workspace::{CheckResult, ProjectUsage, Status, TargetRef, Workspace, is_picture, is_video};
 use craft_anything_engine::{CallOptions, Caller, CancelToken, Engine, ToolOutput};
 use craft_anything_engines::game;
 use craft_anything_evidence::{ErrorCode, ToolError};
@@ -65,6 +65,7 @@ mod tests;
 pub mod tools;
 
 use brief::*;
+use kinds::Delivery;
 pub use kinds::{
     AppKind, BriefCx, BuildCheck, Check, CheckCx, CheckStop, DetectCx, GameKind, KindRegistry, KindWords, MechanicsCheck, TargetKind, WebVisualCheck,
     WebsiteKind,
@@ -122,6 +123,84 @@ impl Wake {
 impl std::fmt::Debug for Wake {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(if self.0.is_some() { "Wake(set)" } else { "Wake(none)" })
+    }
+}
+
+/// The pictures the builder looks at with its message: the person's attached images (newest
+/// first), reference pictures, and frames sampled from attached videos — four of each at most.
+fn attached_pictures(ws: &Workspace) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut attachments: Vec<PathBuf> =
+        std::fs::read_dir(ws.attachments_dir()).map(|rd| rd.flatten().map(|e| e.path()).filter(|p| is_picture(p)).collect()).unwrap_or_default();
+    attachments.sort_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+    attachments.reverse();
+    out.extend(attachments.into_iter().take(4));
+    out.extend(ws.references().into_iter().filter(|p| is_picture(p)).take(4));
+    if let Ok(rd) = std::fs::read_dir(ws.root.join("frames")) {
+        out.extend(rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("png"))).take(4));
+    }
+    out
+}
+
+/// The pictures a check round took of the build, for a backend that receives them attached:
+/// the round's screenshots under checks/round-<n>/, top level first, capped.
+fn round_pictures(ws: &Workspace, round: u32) -> Vec<PathBuf> {
+    let dir = ws.checks_dir().join(format!("round-{round}"));
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut dirs = vec![dir];
+    while let Some(d) = dirs.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for path in rd.flatten().map(|e| e.path()) {
+            if path.is_dir() {
+                dirs.push(path);
+            } else if is_picture(&path) && out.len() < 4 {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+/// How long a video runs, in seconds, when ffprobe can tell.
+fn video_duration(video: &Path) -> Option<f64> {
+    let out = craft_anything_platform::process::Process::new("ffprobe")
+        .args(["-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1"])
+        .arg(video)
+        .timeout(Duration::from_secs(15))
+        .run()
+        .ok()?;
+    out.stdout_text().trim().parse::<f64>().ok().filter(|d| *d > 0.0)
+}
+
+/// Samples a few frames from each attached video into the project, so a backend that can
+/// see images can look at them. Without ffmpeg they're skipped and only the attachment
+/// itself is left.
+fn sample_video_frames(ws: &Workspace) {
+    let videos =
+        std::fs::read_dir(ws.attachments_dir()).map(|rd| rd.flatten().map(|e| e.path()).filter(|p| is_video(p)).collect::<Vec<_>>()).unwrap_or_default();
+    if videos.is_empty() {
+        return;
+    }
+    let frames = ws.root.join("frames");
+    // Frames from an earlier run (another video, or the same one changed) must not mix in.
+    let _ = std::fs::remove_dir_all(&frames);
+    let _ = std::fs::create_dir_all(&frames);
+    for video in videos {
+        let stem = video.file_stem().and_then(|s| s.to_str()).unwrap_or("video").to_string();
+        // Four moments spread across the whole clip; without ffprobe, the first seconds.
+        let times: Vec<f64> = match video_duration(&video) {
+            Some(d) => [0.05, 0.3, 0.55, 0.8].map(|f| d * f).to_vec(),
+            None => vec![1.0, 3.0, 5.0, 7.0],
+        };
+        for (i, at) in times.iter().enumerate() {
+            let _ = craft_anything_platform::process::Process::new("ffmpeg")
+                .args(["-y", "-loglevel", "error", "-ss", &format!("{at:.3}"), "-i"])
+                .arg(&video)
+                .args(["-frames:v", "1"])
+                .arg(frames.join(format!("{stem}_{i:02}.png")))
+                .timeout(Duration::from_secs(60))
+                .run();
+        }
     }
 }
 
@@ -407,6 +486,14 @@ impl RebuildRun {
         if let Some(shown) = opts.shown.clone() {
             feed.lock().unwrap_or_else(PoisonError::into_inner).push(feed::FeedItem::User(feed::UserItem::new(shown, opts.shown_pictures.clone())));
         }
+        // Pictures ride along in the message only for the API loop, when the model can see
+        // them; an agent app opens pictures from disk with its Read tool itself.
+        let pictures = if api.is_some() && entry.takes_pictures() {
+            sample_video_frames(&ws);
+            attached_pictures(&ws)
+        } else {
+            Vec::new()
+        };
         let ctx = Worker {
             wake: opts.wake.clone(),
             engine: hub.engine.clone(),
@@ -416,6 +503,7 @@ impl RebuildRun {
             seen: HashSet::new(),
             inbox: inbox.clone(),
             editor: None,
+            pictures,
             notes: notes.clone(),
             feed: feed.clone(),
             assets: false,
@@ -650,6 +738,9 @@ struct Worker {
     inbox: Inbox,
     /// The game engine's editor for this run (Unity, Unreal or Godot stacks).
     editor: Option<PathBuf>,
+    /// Pictures the builder looks at with its message: reference and attached images, plus
+    /// frames sampled from attached videos when the backend can see images.
+    pictures: Vec<PathBuf>,
     notes: Arc<Mutex<Vec<Note>>>,
     feed: Arc<Mutex<feed::FeedLog>>,
     /// An asset provider's key is set up (or a ComfyUI server, which needs none), so the builder can
@@ -858,7 +949,7 @@ impl Worker {
 
     /// The prompt for notes the person added while the agent worked, if there are any, and the
     /// Just-ask answers it carries so they're marked told once the turn finishes.
-    fn added(&self, ws: &mut Workspace, deep: bool, sees_pictures: bool) -> Result<Option<(String, Vec<AskedQuestion>)>, ToolError> {
+    fn added(&mut self, ws: &mut Workspace, deep: bool, delivery: Delivery) -> Result<Option<(String, Vec<AskedQuestion>)>, ToolError> {
         let mut notes = std::mem::take(&mut *self.notes.lock().unwrap_or_else(PoisonError::into_inner));
         if notes.is_empty() {
             return Ok(None);
@@ -895,8 +986,13 @@ impl Worker {
         let mut questions = attached;
         questions.extend(extra);
         let context = just_asked(&questions);
+        // A builder that receives pictures attached gets the ones the notes carry; one that
+        // opens them from disk is told their paths in the note text instead.
+        if delivery == Delivery::Attached {
+            self.pictures = notes.iter().flat_map(|n| n.pictures.iter().cloned()).filter(|p| is_picture(p)).take(4).collect();
+        }
         let texts: Vec<String> = notes.into_iter().map(|n| n.text).collect();
-        Ok(Some((context + &added_prompt(&texts) + &pictures_reminder(ws, sees_pictures), questions)))
+        Ok(Some((context + &added_prompt(&texts) + &pictures_reminder(ws, delivery), questions)))
     }
 
     /// Decides an ACP builder's permission requests with the same policy Claude Code's approval
@@ -1060,9 +1156,13 @@ impl Worker {
         // A coding agent resumes its own session; our loop resumes its kept transcript.
         let resumable = api.as_ref().is_none_or(crate::agent::ApiConversation::resumed);
         let api_loop = api.is_some();
-        // Agent apps open pictures with their Read tool; the API loop sends text only, so its
-        // builder is told what to use instead (R5.4: models that can see get pictures later).
-        let sees_pictures = !api_loop;
+        // Agent apps open pictures with their Read tool; the API loop attaches them to the
+        // message when the model can see, and is told what to use instead when it can't (R5.4).
+        let delivery = match (api_loop, entry.takes_pictures()) {
+            (false, _) => Delivery::ReadTool,
+            (true, true) => Delivery::Attached,
+            (true, false) => Delivery::Blind,
+        };
         // A session another coding agent saved can't be continued by this one (#469).
         if !api_loop && ws.manifest.agent_session_by.as_deref() != Some(entry.config.model.as_str()) {
             ws.manifest.agent_session = ws.manifest.agent_session_for(&entry.config.model).map(str::to_string);
@@ -1103,11 +1203,11 @@ impl Worker {
             editor: self.editor.as_deref(),
             assets: self.assets,
             image_model: image_model.as_deref(),
-            sees_pictures,
+            delivery,
             sandboxed: craft_anything_platform::in_flatpak() && !study::tools_run_remotely(remote, api_loop),
         };
         // The project's settings as they are now, for an agent that carries on its session.
-        let now = || kind.follow_up_sections(&cx).iter().map(|s| format!("\n\n{s}")).collect::<String>() + &pictures_reminder(ws, sees_pictures);
+        let now = || kind.follow_up_sections(&cx).iter().map(|s| format!("\n\n{s}")).collect::<String>() + &pictures_reminder(ws, delivery);
         let mut prompt = match &opts.message {
             // An agent with a saved session gets the follow-up; one without (an API loop) starts
             // from the brief with the request added.
@@ -1116,7 +1216,7 @@ impl Worker {
             None if carrying_on && !first && has_history => continue_prompt(kind, api_loop) + &now(),
             _ => {
                 let b = brief(kind, &cx, opts.message.as_deref());
-                if api_loop { format!("{API_BUILDER}{}\n\n{b}", if sees_pictures { "" } else { BLIND_BUILDER }) } else { b }
+                if api_loop { format!("{API_BUILDER}{}\n\n{b}", if delivery == Delivery::Blind { BLIND_BUILDER } else { "" }) } else { b }
             }
         };
         // The extraction step left the original's files in app/Original/: the builder starts from them.
@@ -1229,7 +1329,7 @@ impl Worker {
                     progress.save(&ws.root)?;
                 }
                 // What the person added while the agent worked goes in before anything else.
-                if let Some((p, more)) = self.added(ws, deep, sees_pictures)? {
+                if let Some((p, more)) = self.added(ws, deep, delivery)? {
                     asked.extend(more);
                     progress.reset();
                     progress.save(&ws.root)?;
@@ -1262,7 +1362,7 @@ impl Worker {
             for c in &checks {
                 self.emit(RunEvent::Checked(c.clone()));
             }
-            if let Some((p, more)) = self.added(ws, deep, sees_pictures)? {
+            if let Some((p, more)) = self.added(ws, deep, delivery)? {
                 asked.extend(more);
                 progress.reset();
                 progress.save(&ws.root)?;
@@ -1293,8 +1393,13 @@ impl Worker {
             refinements += 1;
             // Nothing written yet: a fix for a build that doesn't exist sends the builder looking for one.
             // It is asked to write the project and to show its build output (#736).
-            let refined = if app_is_empty(ws) { NO_PROJECT_PROMPT.to_string() } else { kind.refine(check, sees_pictures) };
-            prompt = refined + &pictures_reminder(ws, sees_pictures);
+            let refined = if app_is_empty(ws) { NO_PROJECT_PROMPT.to_string() } else { kind.refine(check, delivery) };
+            prompt = refined + &pictures_reminder(ws, delivery);
+            // The check wrote this round's screenshots; a builder that can't open files gets
+            // them attached to the note, as the refinement says.
+            if delivery == Delivery::Attached {
+                self.pictures = round_pictures(ws, check.round);
+            }
             if !api_loop {
                 prompt.push_str(CHECK_BEFORE_REPLYING);
             }
@@ -1820,8 +1925,11 @@ impl Worker {
     ) -> Result<String, ToolError> {
         if retry {
             agent.retry(text);
-        } else {
+        } else if self.pictures.is_empty() {
             agent.send(text);
+        } else {
+            let pictures = std::mem::take(&mut self.pictures);
+            agent.send_pictures(text, &pictures);
         }
         let mut reply = String::new();
         let mut failed = None;

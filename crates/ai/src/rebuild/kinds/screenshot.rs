@@ -17,7 +17,7 @@ pub const SCREENSHOT_CONTRACT: &str = "Give the program a `--screenshot <file.pn
 
 /// Include the shared catalogue's supported entrypoints so the builder knows how checks start it.
 /// A builder that can look at pictures is also told to look at its own.
-pub fn contract(sees_pictures: bool) -> String {
+pub fn contract(delivery: Delivery) -> String {
     let entries = craft_anything_engine::toolchains::catalogue()
         .iter()
         .filter(|t| !t.launch.is_empty())
@@ -26,7 +26,11 @@ pub fn contract(sees_pictures: bool) -> String {
         .join("; ");
     format!(
         "{SCREENSHOT_CONTRACT}{} If not packaging an executable, keep a supported entrypoint directly in app/ ({entries}); wildcard entrypoints must match exactly one file.",
-        if sees_pictures { " Then open it with Read and look at it." } else { "" }
+        match delivery {
+            Delivery::ReadTool => " Then open it with Read and look at it.",
+            Delivery::Attached => " Then look at it: the check attaches its screenshot to the note it sends you.",
+            Delivery::Blind => "",
+        }
     )
 }
 
@@ -458,7 +462,7 @@ mod tests {
     #[test]
     fn a_check_run_is_asked_to_open_behind_without_focus() {
         // The check starts the program after every build; its window mustn't take over the screen.
-        for sees in [false, true] {
+        for sees in [Delivery::ReadTool, Delivery::Attached, Delivery::Blind] {
             let c = contract(sees);
             assert!(c.contains("open the window without taking focus") && c.contains("with_active(false)"), "{c}");
             // A covered window may stop drawing on macOS and Linux, so only Windows is asked to lower it.

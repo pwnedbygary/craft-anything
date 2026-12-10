@@ -210,9 +210,10 @@ pub fn show(ui: &mut Ui, text: &mut String, attachments: &[PathBuf], b: PromptBo
                         }
                     }
                 });
-                // Nothing here turns a video into pictures: say so where it's attached.
+                // A backend that can see images gets a few frames of each video; one that
+                // can't is told the video's name only.
                 if attachments.iter().any(|p| craft_anything_engine::workspace::is_video(p)) {
-                    ui.label(RichText::new(tr("The builder gets videos as files, not as pictures of their frames.")).size(theme::CAPTION).color(t.text_dim));
+                    ui.label(RichText::new(tr("A builder that can see images gets a few frames from each video.")).size(theme::CAPTION).color(t.text_dim));
                 }
                 ui.add_space(theme::space::SM);
             }
@@ -567,7 +568,7 @@ mod tests {
     }
 
     #[test]
-    fn an_attached_video_shows_by_name_and_says_the_builder_gets_the_file() {
+    fn an_attached_video_shows_by_name_and_says_what_the_builder_gets() {
         use egui_kittest::kittest::Queryable as _;
         for (files, video) in [(vec![PathBuf::from("bug.mp4"), PathBuf::from("a.png")], true), (vec![PathBuf::from("a.png")], false)] {
             let mut h = egui_kittest::Harness::new_ui_state(
@@ -594,7 +595,7 @@ mod tests {
             );
             h.run();
             assert_eq!(
-                h.query_by_label("The builder gets videos as files, not as pictures of their frames.").is_some(),
+                h.query_by_label("A builder that can see images gets a few frames from each video.").is_some(),
                 video,
                 "the note shows only while a video is attached"
             );

@@ -104,6 +104,10 @@ impl ToolList {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BackendOptions {
+    /// Whether pictures go to this backend: `None` decides from the model id (the table in
+    /// [`crate::model::takes_pictures`]); `Some` is an explicit choice in the backend's settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pictures: Option<bool>,
     /// Thinking depth (`low`/`medium`/`high`/`xhigh`/`max`) for the Claude API and Claude Code;
     /// `high` unless set. A model without the level gets the nearest one below it. For an
     /// OpenAI-style API, `none` to `xhigh` (Gemini: `minimal` to `high`), sent as its reasoning
@@ -250,6 +254,11 @@ pub struct BackendEntry {
 }
 
 impl BackendEntry {
+    /// Whether pictures go to this backend: the explicit override wins, else the model id.
+    pub fn takes_pictures(&self) -> bool {
+        self.options.pictures.unwrap_or_else(|| crate::model::takes_pictures(&self.config.model))
+    }
+
     /// Older configurations can put OpenCode's variant directly in its model reference.
     fn thinking_from_model(&mut self) {
         if self.config.kind != BackendKind::AgentCli || self.config.model != "opencode" {

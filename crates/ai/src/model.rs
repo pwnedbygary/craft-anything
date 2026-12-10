@@ -354,12 +354,40 @@ pub trait ChatModel: Send {
     }
 }
 
+/// Model ids known to take pictures, matched case-insensitively as substrings. Everything
+/// else is treated as blind, so a server that can't accept pictures is never sent one.
+pub fn takes_pictures(model: &str) -> bool {
+    const TAKES: [&str; 13] =
+        ["claude", "gemini", "gpt-4", "gpt-5", "grok", "deepseek-flash", "deepseek-v4", "kimi", "qwen-vl", "qwen3-vl", "qwen4", "qwen3.8", "llama-4"];
+    let m = model.to_lowercase();
+    TAKES.iter().any(|t| m.contains(t))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use base64::Engine as _;
 
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+
+    #[test]
+    fn vision_models_are_known_by_their_ids() {
+        for id in [
+            "claude-sonnet-4",
+            "gemini-2.5-pro",
+            "gpt-5",
+            "deepseek-flash",
+            "qwen3-vl-32b",
+            "qwen4-35b-a3b-gsq-rco-iq3_xxs",
+            "qwen3.8-flash-next-unsloth-ud-iq4_xs-v31",
+            "llama-4-scout",
+        ] {
+            assert!(takes_pictures(id), "{id}");
+        }
+        for id in ["llama-3-8b", "mistral-7b", "qwen2.5-72b", "deepseek-chat"] {
+            assert!(!takes_pictures(id), "{id}");
+        }
+    }
 
     #[test]
     fn a_pictures_kind_is_read_from_its_bytes() {

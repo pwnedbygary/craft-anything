@@ -28,7 +28,7 @@ fn website_language_follows_delivered_notes_and_survives_restart() {
         worker.notes.lock().unwrap().push(note(id, text));
         notes::hand_over(&inbox, id, text, None).unwrap();
     }
-    let (prompt, _) = worker.added(&mut ws, false, true).unwrap().unwrap();
+    let (prompt, _) = worker.added(&mut ws, false, super::kinds::Delivery::ReadTool).unwrap().unwrap();
     assert!(prompt.contains("Restore the original language"));
     assert!(notes::claim(&inbox).is_empty(), "a hook cannot deliver the same notes again");
     ws.reload().unwrap();
@@ -54,7 +54,8 @@ fn website_language_write_failure_keeps_notes_and_refuses_the_check() {
         }
         // A deterministic write refusal, including on privileged test runners.
         ws.manifest.version = craft_anything_engine::workspace::MANIFEST_VERSION + 1;
-        let error = if claimed { worker.relay_read_notes(&mut ws).unwrap_err() } else { worker.added(&mut ws, false, true).unwrap_err() };
+        let error =
+            if claimed { worker.relay_read_notes(&mut ws).unwrap_err() } else { worker.added(&mut ws, false, super::kinds::Delivery::ReadTool).unwrap_err() };
         assert_eq!(error.code, ErrorCode::NotSupported);
         assert_eq!(ws.manifest.website_language, before);
         assert_eq!(Workspace::open(&ws.root).unwrap().manifest.website_language, before);

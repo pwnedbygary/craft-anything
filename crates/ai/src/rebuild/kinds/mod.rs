@@ -69,6 +69,15 @@ fn is_complement_case(w: &str) -> bool {
     ENDINGS.iter().any(|e| w.ends_with(e))
 }
 
+/// How the builder receives pictures: an agent app opens them from disk with its Read tool,
+/// the API loop attaches them to the message (a model that can see), or nothing reaches it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    ReadTool,
+    Attached,
+    Blind,
+}
+
 /// What the brief is written from.
 pub struct BriefCx<'a> {
     pub ws: &'a Workspace,
@@ -83,9 +92,9 @@ pub struct BriefCx<'a> {
     pub assets: bool,
     /// The picture model chosen in Settings (an asset-table id); `None` = the table's default.
     pub image_model: Option<&'a str>,
-    /// The builder can look at pictures (an agent app opens them with its Read tool). One that
-    /// can't (the API loop) is never sent to open a screenshot; it's told what to use instead.
-    pub sees_pictures: bool,
+    /// How the builder receives pictures ([`Delivery`]): it is never sent to open a screenshot
+    /// it can't see, and is told what to use instead.
+    pub delivery: Delivery,
     /// The builder's tools run in this app's Flatpak sandbox (not on another computer over SSH).
     pub sandboxed: bool,
 }
@@ -143,9 +152,9 @@ pub trait TargetKind: Send + Sync {
     }
     /// The checks that judge a build of this kind for this project, in order.
     fn checks(&self, ws: &Workspace) -> Vec<Box<dyn Check>>;
-    /// The next round's message after a check that wasn't good enough, for a builder that can
-    /// look at pictures or one that can't ([`BriefCx::sees_pictures`]).
-    fn refine(&self, check: &CheckResult, _sees_pictures: bool) -> String {
+    /// The next round's message after a check that wasn't good enough, per how the builder
+    /// receives pictures ([`BriefCx::delivery`]).
+    fn refine(&self, check: &CheckResult, _delivery: Delivery) -> String {
         format!(
             "Check {}: {}\n\nFix this in app/, build again until it succeeds, and reply with 1-2 plain sentences on what you changed.",
             check.round, check.note
